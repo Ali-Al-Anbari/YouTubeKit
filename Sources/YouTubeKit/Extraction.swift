@@ -395,7 +395,6 @@ class Extraction {
     /// apply the decrypted signature to the stream manifest
     class func applySignature(streamManifest: inout [InnerTube.StreamingData.Format], videoInfo: InnerTube.VideoInfo, js: String) throws {
         try Task.checkCancellation()
-        let solver = try SignatureSolver.shared(forJS: js)
 
         var sigInputs: [String] = []
         var nInputs: [String] = []
@@ -419,9 +418,14 @@ class Extraction {
             }
         }
 
-        // Batch solve all signatures and n-parameters
-        let request = SignatureSolver.SolveRequest(nInputs: nInputs, sigInputs: sigInputs)
-        let response = try solver.batchSolve(request: request)
+        let response: SignatureSolver.SolveResponse
+        if sigInputs.isEmpty && nInputs.isEmpty {
+            response = SignatureSolver.SolveResponse(nMap: [:], sigMap: [:])
+        } else {
+            let solver = try SignatureSolver.shared(forJS: js)
+            let request = SignatureSolver.SolveRequest(nInputs: nInputs, sigInputs: sigInputs)
+            response = try solver.batchSolve(request: request)
+        }
 
         var invalidStreamIndices = [Int]()
 
