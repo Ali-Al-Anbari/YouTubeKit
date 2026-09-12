@@ -67,16 +67,26 @@ public class YouTube {
     
     let useOAuth: Bool
     let allowOAuthCache: Bool
+    private let audioOnlyM4AIsSufficient: Bool
     
     let methods: [ExtractionMethod]
     
     private let log = OSLog(YouTube.self)
     
     /// - parameter methods: Methods used to extract streams from the video - ordered by priority (Default: `local` on iOS, macOS, tvOS, visionOS; `remote` on watchOS)
-    public init(videoID: String, proxies: [String: URL] = [:], useOAuth: Bool = false, allowOAuthCache: Bool = false, methods: [ExtractionMethod] = .default) {
+    /// - parameter audioOnlyM4AIsSufficient: Skip the progressive-stream fallback when a native audio-only M4A stream is already available.
+    public init(
+        videoID: String,
+        proxies: [String: URL] = [:],
+        useOAuth: Bool = false,
+        allowOAuthCache: Bool = false,
+        methods: [ExtractionMethod] = .default,
+        audioOnlyM4AIsSufficient: Bool = false
+    ) {
         self.videoID = videoID
         self.useOAuth = useOAuth
         self.allowOAuthCache = allowOAuthCache
+        self.audioOnlyM4AIsSufficient = audioOnlyM4AIsSufficient
         // TODO: install proxies if needed
         
         if methods.isEmpty {
@@ -91,9 +101,24 @@ public class YouTube {
     }
     
     /// - parameter methods: Methods used to extract streams from the video - ordered by priority (Default: `local` on iOS, macOS, tvOS, visionOS; `remote` on watchOS)
-    public convenience init(url: URL, proxies: [String: URL] = [:], useOAuth: Bool = false, allowOAuthCache: Bool = false, methods: [ExtractionMethod] = .default) {
+    /// - parameter audioOnlyM4AIsSufficient: Skip the progressive-stream fallback when a native audio-only M4A stream is already available.
+    public convenience init(
+        url: URL,
+        proxies: [String: URL] = [:],
+        useOAuth: Bool = false,
+        allowOAuthCache: Bool = false,
+        methods: [ExtractionMethod] = .default,
+        audioOnlyM4AIsSufficient: Bool = false
+    ) {
         let videoID = Extraction.extractVideoID(from: url.absoluteString) ?? ""
-        self.init(videoID: videoID, proxies: proxies, useOAuth: useOAuth, allowOAuthCache: allowOAuthCache, methods: methods)
+        self.init(
+            videoID: videoID,
+            proxies: proxies,
+            useOAuth: useOAuth,
+            allowOAuthCache: allowOAuthCache,
+            methods: methods,
+            audioOnlyM4AIsSufficient: audioOnlyM4AIsSufficient
+        )
     }
     
     
@@ -283,7 +308,14 @@ public class YouTube {
                     
                     // if no progressive (audio+video) tracks were found, try to do one more call to maybe get them
                     if !streams.contains(where: { $0.includesVideoAndAudioTrack }) {
-                        if let videoInfo = try? await loadAdditionalVideoInfos(forClient: .mediaConnectFrontend), let streamingData = videoInfo.streamingData {
+                        let hasSufficientAudio = audioOnlyM4AIsSufficient
+                            && streams.filterAudioOnly().contains {
+                                $0.isNativelyPlayable && $0.fileExtension == .m4a
+                            }
+
+                        if !hasSufficientAudio,
+                           let videoInfo = try? await loadAdditionalVideoInfos(forClient: .mediaConnectFrontend),
+                           let streamingData = videoInfo.streamingData {
                             os_log("Found no progressive streams. Called mediaConnectFrontend client to get additional video infos", log: log, type: .info)
                             try await process(streamingData: streamingData, videoInfo: videoInfo)
                         }
