@@ -14,14 +14,6 @@ public class YouTube {
     private var _js: String?
     private var _jsURL: URL?
     
-#if swift(>=5.10)
-    nonisolated(unsafe) private static var __js: String? // caches js between calls
-    nonisolated(unsafe) private static var __jsURL: URL?
-#else
-    private static var __js: String? // caches js between calls
-    private static var __jsURL: URL?
-#endif
-    
     private var _videoInfos: [InnerTube.VideoInfo]?
     
     private var _watchHTML: String?
@@ -45,14 +37,18 @@ public class YouTube {
         }
     }
 
+    public static func clearSharedResourceCache() async {
+        await PlayerResourceCache.shared.clearAllCaches()
+    }
+
     public let videoID: String
     
     var watchURL: URL {
-        URL(string: "https://youtube.com/watch?v=\(videoID)")!
+        URL(string: "https://www.youtube.com/watch?v=\(videoID)")!
     }
     
-    private var extendedWatchURL: URL {
-        URL(string: "https://youtube.com/watch?v=\(videoID)&bpctr=9999999999&has_verified=1")!
+    var extendedWatchURL: URL {
+        URL(string: "https://www.youtube.com/watch?v=\(videoID)&bpctr=9999999999&has_verified=1")!
     }
     
     var embedURL: URL {
@@ -68,6 +64,7 @@ public class YouTube {
     let useOAuth: Bool
     let allowOAuthCache: Bool
     private let audioOnlyM4AIsSufficient: Bool
+    private let session: URLSession
     
     let methods: [ExtractionMethod]
     
@@ -81,12 +78,14 @@ public class YouTube {
         useOAuth: Bool = false,
         allowOAuthCache: Bool = false,
         methods: [ExtractionMethod] = .default,
-        audioOnlyM4AIsSufficient: Bool = false
+        audioOnlyM4AIsSufficient: Bool = false,
+        session: URLSession = .shared
     ) {
         self.videoID = videoID
         self.useOAuth = useOAuth
         self.allowOAuthCache = allowOAuthCache
         self.audioOnlyM4AIsSufficient = audioOnlyM4AIsSufficient
+        self.session = session
         // TODO: install proxies if needed
         
         if methods.isEmpty {
@@ -108,7 +107,8 @@ public class YouTube {
         useOAuth: Bool = false,
         allowOAuthCache: Bool = false,
         methods: [ExtractionMethod] = .default,
-        audioOnlyM4AIsSufficient: Bool = false
+        audioOnlyM4AIsSufficient: Bool = false,
+        session: URLSession = .shared
     ) {
         let videoID = Extraction.extractVideoID(from: url.absoluteString) ?? ""
         self.init(
@@ -117,7 +117,8 @@ public class YouTube {
             useOAuth: useOAuth,
             allowOAuthCache: allowOAuthCache,
             methods: methods,
-            audioOnlyM4AIsSufficient: audioOnlyM4AIsSufficient
+            audioOnlyM4AIsSufficient: audioOnlyM4AIsSufficient,
+            session: session
         )
     }
     
@@ -131,7 +132,8 @@ public class YouTube {
             request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
             request.setValue("en-US,en", forHTTPHeaderField: "accept-language")
             request.httpShouldHandleCookies = false
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
+            try PlayerResourceCache.validateHTTPResponse(response)
             _watchHTML = String(data: data, encoding: .utf8) ?? ""
             return _watchHTML!
         }
@@ -147,7 +149,8 @@ public class YouTube {
             request.setValue("en-US,en", forHTTPHeaderField: "accept-language")
             request.setValue("https://www.reddit.com/", forHTTPHeaderField: "Referer")
             request.httpShouldHandleCookies = false
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
+            try PlayerResourceCache.validateHTTPResponse(response)
             _embedHTML = String(data: data, encoding: .utf8) ?? ""
             return _embedHTML!
         }
@@ -215,16 +218,9 @@ public class YouTube {
             }
             
             let jsURL = try await jsURL
-            
-            if YouTube.__jsURL != jsURL {
-                let (data, _) = try await URLSession.shared.data(from: jsURL)
-                _js = String(data: data, encoding: .utf8) ?? ""
-                YouTube.__js = _js
-                YouTube.__jsURL = jsURL
-            } else {
-                _js = YouTube.__js
-            }
-            return _js!
+            let fetched = try await PlayerResourceCache.shared.playerJS(from: jsURL, session: session)
+            _js = fetched
+            return fetched
         }
     }
 
@@ -255,7 +251,6 @@ public class YouTube {
     /// If the streams have not been initialized, finds all relevant streams and initializes them.
     public var streams: [Stream] {
         get async throws {
-            try await checkAvailability()
             if let cached = _fmtStreams {
                 return cached
             }
@@ -264,6 +259,12 @@ public class YouTube {
                 switch method {
 #if canImport(JavaScriptCore)
                 case .local:
+                    if self.audioOnlyM4AIsSufficient,
+                       let fastStreams = try await self.extractAudioFirstLocalStreams() {
+                        return fastStreams
+                    }
+
+                    try await self.checkAvailability()
                     let allStreamingData = try await self.streamingData
                     let videoInfos = try await self.videoInfos
                     
@@ -274,19 +275,22 @@ public class YouTube {
                         
                         var streamManifest = Extraction.applyDescrambler(streamData: streamingData)
                         
-                        do {
-                            try await Extraction.applySignature(streamManifest: &streamManifest, videoInfo: videoInfo, js: js)
-                        } catch is CancellationError {
-                            // Cancellation is not a stale-JS failure — propagate it
-                            // immediately instead of clearing the cache and retrying.
-                            throw CancellationError()
-                        } catch {
-                            // to force an update to the js file, we clear the cache and retry
-                            _js = nil
-                            _jsURL = nil
-                            YouTube.__js = nil
-                            YouTube.__jsURL = nil
-                            try await Extraction.applySignature(streamManifest: &streamManifest, videoInfo: videoInfo, js: js)
+                        if Extraction.needsSignatureSolving(streamManifest: streamManifest) {
+                            do {
+                                try await Extraction.applySignature(streamManifest: &streamManifest, videoInfo: videoInfo, js: js)
+                            } catch is CancellationError {
+                                // Cancellation is not a stale-JS failure — propagate it
+                                // immediately instead of clearing the cache and retrying.
+                                throw CancellationError()
+                            } catch {
+                                // to force an update to the js file, invalidate the cached js and retry once
+                                if let currentURL = _jsURL {
+                                    await PlayerResourceCache.shared.invalidatePlayerJS(for: currentURL)
+                                }
+                                _js = nil
+                                _jsURL = nil
+                                try await Extraction.applySignature(streamManifest: &streamManifest, videoInfo: videoInfo, js: js)
+                            }
                         }
                         
                         // filter out dubbed audio tracks
@@ -325,6 +329,7 @@ public class YouTube {
 #endif
                     
                 case .remote(let serverURL):
+                    try await self.checkAvailability()
                     let remoteClient = RemoteYouTubeClient(serverURL: serverURL)
                     let remoteStreams = try await remoteClient.extractStreams(forVideoID: videoID)
                     
@@ -336,6 +341,136 @@ public class YouTube {
             return result
         }
     }
+
+#if canImport(JavaScriptCore)
+    private static func isBotOrRateLimitReason(_ reason: String) -> Bool {
+        let lower = reason.lowercased()
+        return lower.contains("not a bot")
+            || lower.contains("unusual traffic")
+            || lower.contains("too many requests")
+            || lower.contains("rate limit")
+    }
+
+    private func validatePlayerPlayability(
+        _ status: InnerTube.VideoInfo.PlayabilityStatus?,
+        hasHLS: Bool
+    ) throws {
+        guard let rawStatus = status?.status?.uppercased() else { return }
+        let reason = status?.reason ?? ""
+        let lowerReason = reason.lowercased()
+
+        switch rawStatus {
+        case "OK":
+            return
+        case "ERROR":
+            throw YouTubeKitError.videoUnavailable
+        case "UNPLAYABLE":
+            if lowerReason.contains("members-only") {
+                throw YouTubeKitError.membersOnly
+            }
+            if lowerReason.contains("in your country") {
+                throw YouTubeKitError.videoRegionBlocked
+            }
+            _ageRestricted = false
+            throw YouTubeKitError.videoAgeRestricted
+        case "LOGIN_REQUIRED":
+            if lowerReason.hasPrefix("this is a private video") || lowerReason.hasPrefix("this video is private") {
+                throw YouTubeKitError.videoPrivate
+            }
+            if Self.isBotOrRateLimitReason(reason) {
+                throw YouTubeKitError.rateLimited
+            }
+            if lowerReason.contains("confirm your age")
+                || lowerReason.contains("age-restricted")
+                || lowerReason.contains("inappropriate for some users") {
+                _ageRestricted = true
+                throw YouTubeKitError.videoAgeRestricted
+            }
+            _ageRestricted = false
+            throw YouTubeKitError.videoAgeRestricted
+        case "LIVE_STREAM":
+            if !hasHLS {
+                throw YouTubeKitError.liveStreamError
+            }
+        default:
+            return
+        }
+    }
+
+    /// Audio-first fast path: resolves via `.visionOS` InnerTube using a session-cached
+    /// `visitorData` token (0 `/watch` HTML scrapes, 0 `.web` requests, 0 `base.js` downloads
+    /// when unciphered M4A/HLS streams are returned). Falls back only on non-rate-limit format gaps.
+    private func extractAudioFirstLocalStreams() async throws -> [Stream]? {
+        var visitorSession = try await PlayerResourceCache.shared.visitorSession(session: session)
+
+        func callVisionOS(visitorData: String) async throws -> InnerTube.VideoInfo {
+            let cfg = Extraction.YtCfg(
+                VISITOR_DATA: visitorData,
+                INNERTUBE_CONTEXT: nil,
+                WEB_PLAYER_CONTEXT_CONFIGS: nil
+            )
+            let innertube = InnerTube(
+                client: .visionOS,
+                signatureTimestamp: nil,
+                ytcfg: cfg,
+                useOAuth: useOAuth,
+                allowCache: allowOAuthCache,
+                session: session
+            )
+            return try await innertube.player(videoID: videoID)
+        }
+
+        var response = try await callVisionOS(visitorData: visitorSession.visitorData)
+
+        if response.playabilityStatus?.status?.uppercased() == "LOGIN_REQUIRED",
+           Self.isBotOrRateLimitReason(response.playabilityStatus?.reason ?? ""),
+           let refreshed = try await PlayerResourceCache.shared.refreshStaleVisitorSessionIfEligible(
+               previous: visitorSession,
+               session: session
+           ) {
+            visitorSession = refreshed
+            response = try await callVisionOS(visitorData: visitorSession.visitorData)
+        }
+
+        try validatePlayerPlayability(
+            response.playabilityStatus,
+            hasHLS: response.streamingData?.hlsManifestUrl != nil
+        )
+
+        if let updatedVisitor = response.responseContext?.visitorData, !updatedVisitor.isEmpty {
+            await PlayerResourceCache.shared.recordVisitorData(updatedVisitor)
+        }
+
+        guard response.videoDetails?.videoId == videoID,
+              let streamingData = response.streamingData else {
+            return nil
+        }
+
+        var streamManifest = Extraction.applyDescrambler(streamData: streamingData)
+        if Extraction.needsSignatureSolving(streamManifest: streamManifest) {
+            return nil
+        }
+
+        streamManifest = Extraction.filterOutDubbedAudio(streamManifest: streamManifest)
+        var existingITags = Set<Int>()
+        var streams = [Stream]()
+        for stream in streamManifest.compactMap({ try? Stream(format: $0) }) {
+            if existingITags.insert(stream.itag.itag).inserted {
+                streams.append(stream)
+            }
+        }
+
+        let hasNativeAudio = streams.filterAudioOnly().contains {
+            $0.isNativelyPlayable && $0.fileExtension == .m4a
+        }
+        guard hasNativeAudio else {
+            return nil
+        }
+
+        _videoInfos = [response]
+        return streams
+    }
+#endif
     
     /// Returns a list of live streams - currently only HLS supported
     /// - Note: Currently doesn't respect `method` set. It always uses `.local`
@@ -355,9 +490,18 @@ public class YouTube {
             if !streamingData.isEmpty {
                 return streamingData
             } else {
-                if let videoInfo = try? await loadAdditionalVideoInfos(forClient: .webEmbed), let streamingData = videoInfo.streamingData {
-                    _videoInfos = [videoInfo]
-                    return [streamingData]
+                do {
+                    let videoInfo = try await loadAdditionalVideoInfos(forClient: .webEmbed)
+                    if let streamingData = videoInfo.streamingData {
+                        _videoInfos = [videoInfo]
+                        return [streamingData]
+                    }
+                } catch YouTubeKitError.rateLimited {
+                    throw YouTubeKitError.rateLimited
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Fall through to age-gate check for non-rate-limit errors.
                 }
 
                 try await bypassAgeGate()
@@ -396,42 +540,35 @@ public class YouTube {
 
             let signatureTimestamp = try await signatureTimestamp
             let ytcfg = try await ytcfg
-            
-            let innertubeClients: [InnerTube.ClientType] = [.visionOS, .web]
-            
-            let results: [Result<InnerTube.VideoInfo, Error>] = await innertubeClients.concurrentMap { [videoID, useOAuth, allowOAuthCache] client in
-                let innertube = InnerTube(client: client, signatureTimestamp: signatureTimestamp, ytcfg: ytcfg, useOAuth: useOAuth, allowCache: allowOAuthCache)
-                
-                do {
-                    let innertubeResponse = try await innertube.player(videoID: videoID)
-                    return .success(innertubeResponse)
-                } catch let error {
-                    return .failure(error)
-                }
-            }
-            
+
             var videoInfos = [InnerTube.VideoInfo]()
             var errors = [Error]()
-            
-            for result in results {
-                switch result {
-                case .success(let innertubeResponse):
-                    videoInfos.append(innertubeResponse)
-                case .failure(let error):
+
+            let clients: [InnerTube.ClientType] = audioOnlyM4AIsSufficient ? [.web] : [.visionOS, .web]
+            for client in clients {
+                let innertube = InnerTube(client: client, signatureTimestamp: signatureTimestamp, ytcfg: ytcfg, useOAuth: useOAuth, allowCache: allowOAuthCache, session: session)
+                do {
+                    let innertubeResponse = try await innertube.player(videoID: videoID)
+                    if innertubeResponse.videoDetails?.videoId == videoID {
+                        videoInfos.append(innertubeResponse)
+                        if audioOnlyM4AIsSufficient, innertubeResponse.streamingData != nil {
+                            break
+                        }
+                    } else {
+                        os_log("Skipping player response from %{public}@ client. Got player response for %{public}@ instead of %{public}@", log: log, type: .info, client.rawValue, innertubeResponse.videoDetails?.videoId ?? "nil", videoID)
+                    }
+                } catch YouTubeKitError.rateLimited {
+                    throw YouTubeKitError.rateLimited
+                } catch let error {
                     errors.append(error)
                 }
             }
             
             // append potentially extracted video info (with least priority)
-            if let watchVideoInfo = await watchVideoInfoTask.value {
+            if let watchVideoInfo = await watchVideoInfoTask.value,
+               watchVideoInfo.videoDetails?.videoId == videoID {
                 videoInfos.append(watchVideoInfo)
             }
-            
-            // remove video infos with incorrect videoID
-            for (i, videoInfo) in videoInfos.enumerated() where videoInfo.videoDetails?.videoId != videoID {
-                os_log("Skipping player response from client %{public}i. Got player response for %{public}@ instead of %{public}@", log: log, type: .info, i, videoInfo.videoDetails?.videoId ?? "nil", videoID)
-            }
-            videoInfos = videoInfos.filter { $0.videoDetails?.videoId == videoID }
             
             if videoInfos.isEmpty {
                 throw errors.first ?? YouTubeKitError.extractError
@@ -449,7 +586,7 @@ public class YouTube {
         } else {
             try await ytcfg
         }
-        let innertube = InnerTube(client: client, signatureTimestamp: signatureTimestamp, ytcfg: ytcfg, useOAuth: useOAuth, allowCache: allowOAuthCache)
+        let innertube = InnerTube(client: client, signatureTimestamp: signatureTimestamp, ytcfg: ytcfg, useOAuth: useOAuth, allowCache: allowOAuthCache, session: session)
         let videoInfo = try await innertube.player(videoID: videoID)
         
         // ignore if incorrect videoID
@@ -464,10 +601,13 @@ public class YouTube {
     private func bypassAgeGate() async throws {
         let signatureTimestamp = try await signatureTimestamp
         let ytcfg = try await ytcfg
-        let innertube = InnerTube(client: .webCreator, signatureTimestamp: signatureTimestamp, ytcfg: ytcfg, useOAuth: useOAuth, allowCache: allowOAuthCache)
+        let innertube = InnerTube(client: .webCreator, signatureTimestamp: signatureTimestamp, ytcfg: ytcfg, useOAuth: useOAuth, allowCache: allowOAuthCache, session: session)
         let innertubeResponse = try await innertube.player(videoID: videoID)
 
         if innertubeResponse.playabilityStatus?.status == "UNPLAYABLE" || innertubeResponse.playabilityStatus?.status == "LOGIN_REQUIRED" {
+            if Self.isBotOrRateLimitReason(innertubeResponse.playabilityStatus?.reason ?? "") {
+                throw YouTubeKitError.rateLimited
+            }
             throw YouTubeKitError.videoAgeRestricted
         }
 

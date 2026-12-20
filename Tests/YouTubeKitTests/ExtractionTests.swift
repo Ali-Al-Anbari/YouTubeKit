@@ -20,7 +20,7 @@ final class ExtractionTests: XCTestCase {
     func testJSURLUsesExtractedPlayerPath() throws {
         let html = #"ytcfg.set({"STS":20515});var ytInitialPlayerResponse = {};var ytplayer = {"config":{"assets":{"js":"/s/player/6c5cb4f4/player_ias.vflset/en_US/base.js"}}};"#
         let jsURL = try Extraction.jsURL(html: html)
-        XCTAssertEqual(jsURL, "https://youtube.com/s/player/6c5cb4f4/player_ias.vflset/en_US/base.js")
+        XCTAssertEqual(jsURL, "https://www.youtube.com/s/player/6c5cb4f4/player_ias.vflset/en_US/base.js")
     }
 
     func testSignatureTimestampUsesExtractedValue() throws {

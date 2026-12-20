@@ -19,6 +19,7 @@ public enum YouTubeKitError: String, Error {
     case recordingUnavailable
     case membersOnly
     case videoRegionBlocked
+    case rateLimited
 }
 
 extension YouTubeKitError: LocalizedError {
@@ -39,6 +40,9 @@ extension YouTubeKitError: LocalizedError {
 
         case .membersOnly:
             return NSLocalizedString("Video is members only", comment: "")
+
+        case .rateLimited:
+            return NSLocalizedString("YouTube rate limited this request (HTTP 429)", comment: "")
 
         default: return nil
         }

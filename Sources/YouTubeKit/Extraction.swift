@@ -42,13 +42,13 @@ class Extraction {
            let _ = groupMatches[2]?.content,
            let suffix = groupMatches[3]?.content {
             let fixedURL = prefix + PLAYER_ID_OVERRIDE + suffix
-            guard let normalizedURL = URL(string: fixedURL, relativeTo: URL(string: "https://youtube.com"))?.absoluteURL else {
+            guard let normalizedURL = URL(string: fixedURL, relativeTo: URL(string: "https://www.youtube.com"))?.absoluteURL else {
                 throw YouTubeKitError.regexMatchError
             }
             return normalizedURL.absoluteString
         }
 
-        guard let normalizedURL = URL(string: baseURL, relativeTo: URL(string: "https://youtube.com"))?.absoluteURL else {
+        guard let normalizedURL = URL(string: baseURL, relativeTo: URL(string: "https://www.youtube.com"))?.absoluteURL else {
             throw YouTubeKitError.regexMatchError
         }
         return normalizedURL.absoluteString
@@ -392,6 +392,21 @@ class Extraction {
     }
     
 #if canImport(JavaScriptCore)
+    class func needsSignatureSolving(streamManifest: [InnerTube.StreamingData.Format]) -> Bool {
+        for stream in streamManifest {
+            guard let url = stream.url,
+                  let urlComponents = URLComponents(string: url) else { continue }
+            let signatureFound = url.contains("signature") || (stream.s == nil && (url.contains("&sig=") || url.contains("&lsig=")))
+            if !signatureFound && stream.s != nil {
+                return true
+            }
+            if urlComponents.queryItems?["n"] != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     /// apply the decrypted signature to the stream manifest
     class func applySignature(streamManifest: inout [InnerTube.StreamingData.Format], videoInfo: InnerTube.VideoInfo, js: String) throws {
         try Task.checkCancellation()

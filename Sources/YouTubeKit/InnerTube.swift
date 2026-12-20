@@ -99,10 +99,11 @@ class InnerTube {
 
     private let ytcfg: Extraction.YtCfg
     private let signatureTimestamp: Int?
+    private let session: URLSession
     
     private let baseURL = "https://www.youtube.com/youtubei/v1"
     
-    init(client: ClientType = .ios, signatureTimestamp: Int?, ytcfg: Extraction.YtCfg, useOAuth: Bool = false, allowCache: Bool = true) {
+    init(client: ClientType = .ios, signatureTimestamp: Int?, ytcfg: Extraction.YtCfg, useOAuth: Bool = false, allowCache: Bool = true, session: URLSession = .shared) {
         self.context = defaultClients[client]!.context
         self.apiKey = defaultClients[client]!.apiKey
         self.headers = defaultClients[client]!.headers
@@ -112,10 +113,33 @@ class InnerTube {
         self.ytcfg = ytcfg
         self.useOAuth = useOAuth
         self.allowCache = allowCache
+        self.session = session
         
         if useOAuth && allowCache {
             // TODO: load from cache file
         }
+    }
+
+    private struct VisitorIDResponse: Decodable {
+        let responseContext: VideoInfo.ResponseContext?
+    }
+
+    static func fetchVisitorData(session: URLSession = .shared) async throws -> String {
+        let helper = InnerTube(
+            client: .visionOS,
+            signatureTimestamp: nil,
+            ytcfg: Extraction.YtCfg(VISITOR_DATA: nil, INNERTUBE_CONTEXT: nil, WEB_PLAYER_CONTEXT_CONFIGS: nil),
+            session: session
+        )
+        let response: VisitorIDResponse = try await helper.callAPI(
+            endpoint: helper.baseURL + "/visitor_id",
+            query: [URLQueryItem(name: "prettyPrint", value: "false")],
+            object: helper.baseData
+        )
+        guard let visitorData = response.responseContext?.visitorData, !visitorData.isEmpty else {
+            throw YouTubeKitError.extractError
+        }
+        return visitorData
     }
     
     func cacheTokens() {
@@ -167,7 +191,9 @@ class InnerTube {
         request.addValue(ytcfg.userAgent ?? "Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         request.addValue("en-US,en", forHTTPHeaderField: "accept-language")
         
-        request.addValue(ytcfg.visitorData ?? "", forHTTPHeaderField: "X-Goog-Visitor-Id")
+        if let visitorData = ytcfg.visitorData, !visitorData.isEmpty {
+            request.addValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
         request.addValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
         
         for (key, value) in headers {
@@ -176,15 +202,21 @@ class InnerTube {
         
         // TODO: handle oauth auth case again
         
-        let (responseData, _) = try await URLSession.shared.data(for: request)
+        let (responseData, response) = try await session.data(for: request)
+        try PlayerResourceCache.validateHTTPResponse(response)
         
         return try JSONDecoder().decode(T.self, from: responseData)
     }
     
     struct VideoInfo: Decodable {
+        let responseContext: ResponseContext?
         let playabilityStatus: PlayabilityStatus?
         let streamingData: StreamingData?
         let videoDetails: VideoDetails?
+
+        struct ResponseContext: Decodable {
+            let visitorData: String?
+        }
 
         struct PlayabilityStatus: Decodable {
             let status: String?
