@@ -576,6 +576,8 @@ public class YouTube {
                     } else {
                         os_log("Skipping player response from %{public}@ client. Got player response for %{public}@ instead of %{public}@", log: log, type: .info, client.rawValue, innertubeResponse.videoDetails?.videoId ?? "nil", videoID)
                     }
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch YouTubeKitError.rateLimited {
                     throw YouTubeKitError.rateLimited
                 } catch let error {

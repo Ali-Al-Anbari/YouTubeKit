@@ -22,8 +22,13 @@ extension Task {
         var lastError: any Error = RetryError.emptyMethods
         
         for method in methods {
+            try _Concurrency.Task<Never, Never>.checkCancellation()
             do {
                 return try await block(method)
+            } catch let error as CancellationError {
+                throw error
+            } catch YouTubeKitError.rateLimited {
+                throw YouTubeKitError.rateLimited
             } catch let error {
                 lastError = error
             }
