@@ -213,6 +213,21 @@ class InnerTube {
         let playabilityStatus: PlayabilityStatus?
         let streamingData: StreamingData?
         let videoDetails: VideoDetails?
+        let captions: Captions?
+
+        private enum CodingKeys: String, CodingKey {
+            case responseContext, playabilityStatus, streamingData, videoDetails, captions
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            responseContext = try container.decodeIfPresent(ResponseContext.self, forKey: .responseContext)
+            playabilityStatus = try container.decodeIfPresent(PlayabilityStatus.self, forKey: .playabilityStatus)
+            streamingData = try container.decodeIfPresent(StreamingData.self, forKey: .streamingData)
+            videoDetails = try container.decodeIfPresent(VideoDetails.self, forKey: .videoDetails)
+            // Never allow an unexpected captions schema change to fail stream extraction.
+            captions = try? container.decodeIfPresent(Captions.self, forKey: .captions)
+        }
 
         struct ResponseContext: Decodable {
             let visitorData: String?
@@ -221,6 +236,55 @@ class InnerTube {
         struct PlayabilityStatus: Decodable {
             let status: String?
             let reason: String?
+        }
+
+        struct Captions: Decodable {
+            let playerCaptionsTracklistRenderer: TracklistRenderer?
+
+            struct TracklistRenderer: Decodable {
+                let captionTracks: [RawCaptionTrack]?
+            }
+
+            struct RawCaptionTrack: Decodable {
+                let baseUrl: String?
+                let languageCode: String?
+                let vssId: String?
+                let kind: String?
+                let isTranslatable: Bool?
+                let name: Label?
+
+                struct Label: Decodable {
+                    let simpleText: String?
+                    let runs: [Run]?
+
+                    struct Run: Decodable {
+                        let text: String?
+                    }
+
+                    var resolvedText: String? {
+                        if let simpleText, !simpleText.isEmpty { return simpleText }
+                        let joined = runs?.compactMap(\.text).joined()
+                        return (joined?.isEmpty == false) ? joined : nil
+                    }
+                }
+
+                func toPublicTrack() -> YouTubeCaptionTrack? {
+                    guard let baseUrl,
+                          let url = URL(string: baseUrl),
+                          let scheme = url.scheme?.lowercased(),
+                          scheme == "https" || scheme == "http",
+                          let languageCode, !languageCode.isEmpty
+                    else { return nil }
+                    return YouTubeCaptionTrack(
+                        baseURL: url,
+                        languageCode: languageCode,
+                        name: name?.resolvedText,
+                        kind: kind,
+                        vssID: vssId,
+                        isTranslatable: isTranslatable ?? false
+                    )
+                }
+            }
         }
 
         struct VideoDetails: Decodable {
